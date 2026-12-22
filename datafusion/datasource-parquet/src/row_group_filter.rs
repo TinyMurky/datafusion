@@ -55,7 +55,23 @@ pub(crate) fn row_group_in_range(
         // The rule from before this option existed. Unlike `Midpoint`, it
         // keeps a dictionary page offset that follows the first data page.
         RowGroupRangeAssignment::StartOffset => {
-            col.dictionary_page_offset().unwrap_or(data_page_offset)
+            let start = col.dictionary_page_offset().unwrap_or(data_page_offset);
+            if start == 0 {
+                // Without a column key, Parquet reports offset zero. Use the
+                // earliest readable page, or keep zero if none is available.
+                metadata
+                    .columns()
+                    .iter()
+                    .flat_map(|col| {
+                        [col.dictionary_page_offset(), Some(col.data_page_offset())]
+                    })
+                    .flatten()
+                    .filter(|&offset| offset > 0)
+                    .min()
+                    .unwrap_or_default()
+            } else {
+                start
+            }
         }
         // Like parquet-java, ignore a dictionary page after the first data page
         RowGroupRangeAssignment::Midpoint => col
@@ -818,6 +834,46 @@ mod tests {
         assert!(row_groups_in_range(&groups, split, end, StartOffset).is_empty());
         assert_eq!(row_groups_in_range(&groups, 0, split, Midpoint), [0]);
         assert_eq!(row_groups_in_range(&groups, split, end, Midpoint), [1]);
+    }
+
+    #[test]
+    fn start_offset_falls_back_only_when_column_zero_is_unavailable() {
+        let schema = get_test_schema_descr(vec![
+            PrimitiveTypeField::new("c1", PhysicalType::INT32),
+            PrimitiveTypeField::new("c2", PhysicalType::INT32),
+            PrimitiveTypeField::new("c3", PhysicalType::INT32),
+        ]);
+        let group = |offsets: [(i64, Option<i64>); 3]| {
+            let columns = offsets
+                .into_iter()
+                .enumerate()
+                .map(|(i, (data, dictionary))| {
+                    ColumnChunkMetaData::builder(schema.column(i))
+                        .set_data_page_offset(data)
+                        .set_dictionary_page_offset(dictionary)
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            RowGroupMetaData::builder(Arc::clone(&schema))
+                .set_column_metadata(columns)
+                .build()
+                .unwrap()
+        };
+
+        // Missing column keys leave the corresponding page offsets at zero.
+        let groups = [
+            group([(0, None), (300, None), (250, Some(200))]),
+            group([(500, None), (400, None), (450, None)]),
+            group([(0, None); 3]),
+        ];
+        let assigned = |start, end| {
+            row_groups_in_range(&groups, start, end, RowGroupRangeAssignment::StartOffset)
+        };
+        assert_eq!(assigned(0, 200), [2]);
+        assert_eq!(assigned(200, 250), [0]);
+        assert!(assigned(250, 500).is_empty());
+        assert_eq!(assigned(500, 600), [1]);
     }
 
     /// Wherever a file is split in two, each row group is read exactly once
